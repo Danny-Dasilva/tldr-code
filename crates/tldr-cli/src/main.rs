@@ -413,8 +413,36 @@ pub enum BugbotCommand {
     Check(BugbotCheckArgs),
 }
 
+/// Initialize the global Rayon thread pool with a conservative worker cap.
+///
+/// Rayon (used transitively via `tldr-core`) otherwise sizes its pool to
+/// `num_cpus`, which is unnecessarily aggressive for short-lived CLI
+/// invocations and contributes to peak memory / IO pressure on large
+/// machines. We cap at 4 workers by default, overridable via
+/// `TLDR_MAX_WORKERS`. `build_global` errors if a pool already exists;
+/// we intentionally ignore that (only the first initializer wins).
+fn init_rayon_pool() {
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4);
+    let workers: usize = std::env::var("TLDR_MAX_WORKERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|n: &usize| *n > 0)
+        .unwrap_or(default_workers);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build_global();
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    // Cap parallelism before any rayon `par_iter` runs (tldr-core uses rayon
+    // across quality/search modules). `build_global` is effectively a no-op
+    // if another entry point already initialized the pool.
+    init_rayon_pool();
 
     // Set up verbose logging if requested
     if cli.verbose {

@@ -19,7 +19,6 @@
 //! - equivalence: `dfg::gvn::compute_gvn`
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -293,8 +292,11 @@ fn run_equivalence_sweep(path: &str) -> TldrResult<Vec<serde_json::Value>> {
     let mut results: Vec<serde_json::Value> = Vec::new();
 
     if target.is_file() {
-        // Single file
-        if let Ok(source) = fs::read_to_string(target) {
+        // Single file — pre-read size guard (M6) so a multi-GB input cannot
+        // OOM the orchestrator before GVN ever runs.
+        if let Ok(source) =
+            crate::fs::read_to_string_bounded(target, *crate::fs::TLDR_MAX_FILE_SIZE_BYTES)
+        {
             let reports = compute_gvn(&source, None);
             for r in reports {
                 results.push(r.to_dict());
@@ -310,7 +312,11 @@ fn run_equivalence_sweep(path: &str) -> TldrResult<Vec<serde_json::Value>> {
             .collect();
 
         for file_path in python_files {
-            if let Ok(source) = fs::read_to_string(&file_path) {
+            // Same size guard for each file in the sweep.
+            if let Ok(source) = crate::fs::read_to_string_bounded(
+                &file_path,
+                *crate::fs::TLDR_MAX_FILE_SIZE_BYTES,
+            ) {
                 let reports = compute_gvn(&source, None);
                 for r in reports {
                     results.push(r.to_dict());

@@ -47,11 +47,19 @@ pub struct DaemonConfig {
 
 impl Default for DaemonConfig {
     fn default() -> Self {
+        // Allow `TLDR_IDLE_TIMEOUT_SECS` to override the compiled-in default,
+        // mirroring the llm-tldr sibling. Invalid / unset values fall back to
+        // `IDLE_TIMEOUT_SECS` (30 min).
+        let idle_timeout_secs = std::env::var("TLDR_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(IDLE_TIMEOUT_SECS);
+
         Self {
             semantic_enabled: true,
             auto_reindex_threshold: DEFAULT_REINDEX_THRESHOLD,
             semantic_model: "bge-large-en-v1.5".to_string(),
-            idle_timeout_secs: IDLE_TIMEOUT_SECS,
+            idle_timeout_secs,
         }
     }
 }
@@ -138,17 +146,25 @@ pub struct SessionStats {
     /// When session started (ISO 8601 timestamp)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Last time this session recorded activity — used by the daemon's
+    /// session-map TTL eviction. `None` means "never observed activity since
+    /// construction" (treated as `started_at` by the evictor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl SessionStats {
     /// Create a new session with the given ID
     pub fn new(session_id: String) -> Self {
+        let now = chrono::Utc::now();
         Self {
             session_id,
             raw_tokens: 0,
             tldr_tokens: 0,
             requests: 0,
-            started_at: Some(chrono::Utc::now()),
+            started_at: Some(now),
+            last_seen: Some(now),
         }
     }
 
@@ -157,6 +173,7 @@ impl SessionStats {
         self.raw_tokens += raw_tokens;
         self.tldr_tokens += tldr_tokens;
         self.requests += 1;
+        self.last_seen = Some(chrono::Utc::now());
     }
 
     /// Tokens saved
@@ -482,6 +499,8 @@ mod tests {
 
     #[test]
     fn test_daemon_config_default() {
+        // Clear env so the compiled-in default applies deterministically.
+        std::env::remove_var("TLDR_IDLE_TIMEOUT_SECS");
         let config = DaemonConfig::default();
 
         assert!(config.semantic_enabled);
@@ -544,6 +563,7 @@ mod tests {
             tldr_tokens: 100,
             requests: 10,
             started_at: None,
+            last_seen: None,
         };
 
         assert_eq!(stats.savings_tokens(), 900);
@@ -558,6 +578,7 @@ mod tests {
             tldr_tokens: 0,
             requests: 0,
             started_at: None,
+            last_seen: None,
         };
 
         assert_eq!(stats.savings_tokens(), 0);

@@ -72,9 +72,12 @@ pub fn get_dfg_context(
 ) -> TldrResult<DfgInfo> {
     // Determine if input is a file path or source code
     let (tree, source) = if Path::new(source_or_path).exists() {
-        // Read file content
-        let source = std::fs::read_to_string(Path::new(source_or_path))
-            .map_err(crate::TldrError::IoError)?;
+        // M6: pre-read size guard. Parsing a multi-GB file would previously
+        // OOM here before the parser even saw the input.
+        let source = crate::fs::read_to_string_bounded(
+            Path::new(source_or_path),
+            *crate::fs::TLDR_MAX_FILE_SIZE_BYTES,
+        )?;
         // Parse with the provided language (not detected from extension)
         let tree = parse(&source, language)?;
         (tree, source)

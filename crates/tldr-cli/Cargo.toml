@@ -51,6 +51,14 @@ dirs = "5"
 which = "6"
 tempfile = { workspace = true }
 
+# Rayon: used in main.rs to cap the global worker pool before any
+# `par_iter` runs in tldr-core.
+rayon = "1.10"
+
+# Daemon memory defenses: RSS polling + RLIMIT_AS
+sysinfo = { workspace = true }
+rlimit = { workspace = true }
+
 # Tree-sitter for AST parsing in contracts/patterns commands
 tree-sitter = { workspace = true }
 tree-sitter-python = { workspace = true }

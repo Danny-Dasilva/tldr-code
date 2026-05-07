@@ -614,9 +614,16 @@ pub fn find_text_candidates(
         .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
         .filter(|e| is_source_file(e.path(), language))
     {
-        let content = match std::fs::read_to_string(entry.path()) {
+        // M6: pre-read size guard on the search path. A single generated/
+        // minified file would otherwise allocate hundreds of MB just to scan
+        // for regex candidates. Skip oversize files silently (matches the
+        // existing "skip files we can't read" behaviour).
+        let content = match crate::fs::read_to_string_bounded(
+            entry.path(),
+            *crate::fs::TLDR_SEARCH_MAX_BYTES,
+        ) {
             Ok(c) => c,
-            Err(_) => continue, // Skip files we can't read
+            Err(_) => continue, // Skip files we can't read or that are too large
         };
 
         for (line_num, line) in content.lines().enumerate() {

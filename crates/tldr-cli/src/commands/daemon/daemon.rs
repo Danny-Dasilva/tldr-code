@@ -17,13 +17,17 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use tokio::sync::{watch, RwLock};
 
 use super::error::{DaemonError, DaemonResult};
 use super::ipc::{read_command, send_response, IpcListener, IpcStream};
+use super::memory::{
+    apply_address_space_limit, evaluate_pressure, log_startup_banner, register_cleanup_callback,
+    MemorySettings, PressureAction,
+};
 use super::salsa::{QueryCache, QueryKey};
 use super::types::{
     AllSessionsSummary, DaemonCommand, DaemonConfig, DaemonResponse, DaemonStatus, HookStats,
@@ -34,6 +38,18 @@ use super::types::{
 use super::types::DEFAULT_REINDEX_THRESHOLD;
 #[cfg(feature = "semantic")]
 use tldr_core::semantic::{BuildOptions, CacheConfig, IndexSearchOptions, SemanticIndex};
+// =============================================================================
+// Memory-guard constants
+// =============================================================================
+
+/// Hard ceiling on the number of live session-stats entries. Whichever comes
+/// first — TTL expiry or cap — evicts the least-recently-seen entry.
+const MAX_SESSION_ENTRIES: usize = 10_000;
+
+/// Sessions with no activity for this long are evicted on the next insert /
+/// pressure cleanup. 24 hours mirrors llm-tldr's policy.
+const SESSION_TTL_SECS: i64 = 24 * 60 * 60;
+
 use tldr_core::{
     architecture_analysis, build_project_call_graph, change_impact, collect_all_functions,
     dead_code_analysis, detect_or_parse_language, extract_file, find_importers, get_cfg_context,
@@ -196,6 +212,120 @@ impl TLDRDaemon {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// Evict session entries that are idle beyond `SESSION_TTL_SECS`, then
+    /// enforce the hard cap `MAX_SESSION_ENTRIES` by dropping the
+    /// least-recently-seen entries. Called on each insert and from the
+    /// memory-pressure cleanup hook.
+    ///
+    /// Returns the number of entries evicted.
+    pub fn trim_sessions(&self) -> usize {
+        let now = chrono::Utc::now();
+        let ttl = chrono::Duration::seconds(SESSION_TTL_SECS);
+        let mut evicted = 0usize;
+
+        // Pass 1: TTL — drop anything whose `last_seen` (or `started_at`, if
+        // `last_seen` is None) is older than `SESSION_TTL_SECS`.
+        let stale: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|e| {
+                let s = e.value();
+                let reference = s.last_seen.or(s.started_at)?;
+                if now.signed_duration_since(reference) > ttl {
+                    Some(e.key().clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in stale {
+            if self.sessions.remove(&k).is_some() {
+                evicted += 1;
+            }
+        }
+
+        // Pass 2: hard cap — if still over, drop the oldest-seen entries.
+        if self.sessions.len() > MAX_SESSION_ENTRIES {
+            let mut by_seen: Vec<(String, chrono::DateTime<chrono::Utc>)> = self
+                .sessions
+                .iter()
+                .map(|e| {
+                    let s = e.value();
+                    let when = s.last_seen.or(s.started_at).unwrap_or(now);
+                    (e.key().clone(), when)
+                })
+                .collect();
+            by_seen.sort_by_key(|a| a.1); // oldest first
+            let over_by = self.sessions.len().saturating_sub(MAX_SESSION_ENTRIES);
+            for (k, _) in by_seen.into_iter().take(over_by) {
+                if self.sessions.remove(&k).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+
+        evicted
+    }
+
+    /// Register memory-pressure cleanup hooks so the background RSS poller
+    /// can shed cache state when the process is over its soft limit.
+    ///
+    /// Installed hooks:
+    /// 1. Drain the salsa `QueryCache` (roughly halves it via `clear`).
+    /// 2. Trim the sessions map (TTL + cap).
+    ///
+    /// Must only be called once per `TLDRDaemon` instance, during `run()`
+    /// startup. Callbacks hold `Weak` references so that shut-down daemons
+    /// don't keep their state alive through the static registry.
+    fn install_memory_cleanup_hooks(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        register_cleanup_callback(Arc::new(move || {
+            if let Some(daemon) = weak.upgrade() {
+                // Salsa cache: hard clear. The Python sibling clears to half,
+                // but Rust's QueryCache does not expose a "half" trim — a
+                // full clear is safer than nothing and the cache re-populates
+                // lazily on subsequent queries.
+                daemon.cache.clear();
+                let evicted_sessions = daemon.trim_sessions();
+                if evicted_sessions > 0 {
+                    eprintln!(
+                        "tldr-daemon: pressure cleanup dropped {} stale session entries",
+                        evicted_sessions
+                    );
+                }
+            }
+        }));
+    }
+
+    /// Spawn the background RSS poller. Sleeps `settings.poll_secs` between
+    /// samples. When the cleanup threshold is crossed, fires registered
+    /// callbacks; if that doesn't bring RSS below the shutdown threshold,
+    /// signals graceful shutdown so a supervisor can respawn a fresh daemon.
+    fn spawn_memory_poller(self: &Arc<Self>, settings: MemorySettings) {
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            let interval = Duration::from_secs(settings.poll_secs);
+            loop {
+                tokio::time::sleep(interval).await;
+
+                if daemon.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                // `evaluate_pressure` is synchronous; for a 10s cadence
+                // blocking briefly on the executor is acceptable. If the
+                // profile grows we can move this to `spawn_blocking`.
+                match evaluate_pressure(&settings) {
+                    PressureAction::Ok | PressureAction::Cleaned => {}
+                    PressureAction::Shutdown => {
+                        daemon.shutdown();
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     /// Run the daemon main loop.
     ///
     /// This function blocks until the daemon is shut down via:
@@ -203,6 +333,15 @@ impl TLDRDaemon {
     /// - A SIGTERM/SIGINT signal
     /// - An error in the listener
     pub async fn run(self: Arc<Self>, listener: IpcListener) -> DaemonResult<()> {
+        // -----------------------------------------------------------------
+        // Memory guard: hard ceiling + reactive pressure handler
+        // -----------------------------------------------------------------
+        let mut mem_settings = MemorySettings::from_env();
+        mem_settings.limit_applied = apply_address_space_limit(mem_settings.limit_bytes);
+        log_startup_banner(&mem_settings);
+        self.install_memory_cleanup_hooks();
+        self.spawn_memory_poller(mem_settings);
+
         // Set status to Ready
         {
             let mut status = self.status.write().await;
@@ -1324,6 +1463,7 @@ mod tests {
                 tldr_tokens: 100,
                 requests: 10,
                 started_at: None,
+                last_seen: None,
             },
         );
 

@@ -99,6 +99,11 @@ lru = "0.12"
 
 # Binary lookup on PATH (M11 VAL-010: change-impact git resolver)
 which = "6"
+# Process memory introspection (RSS polling for daemon pressure handler)
+sysinfo = "0.32"
+
+# OS resource limits (RLIMIT_AS hard ceiling for daemon)
+rlimit = "0.10"
 
 # Testing
 tempfile = "3.0"

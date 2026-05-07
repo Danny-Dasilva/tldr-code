@@ -260,6 +260,13 @@ impl ParserPool {
     /// Dispatches to the grammar dialect appropriate for the file
     /// extension (`.tsx` / `.jsx` route to TSX). Handles encoding with
     /// UTF-8 lossy fallback (M2 mitigation).
+    ///
+    /// # Memory safety (M6)
+    ///
+    /// Checks file size against `MAX_PARSE_SIZE` **before** reading via
+    /// `crate::fs::read_bounded`. Previously this function slurped the
+    /// whole file and only then checked `source.len()`, which could OOM
+    /// on large generated/minified files.
     pub fn parse_file(&self, path: &std::path::Path) -> TldrResult<(Tree, String, TldrLanguage)> {
         self.parse_file_with_lang(path, None)
     }
@@ -314,16 +321,9 @@ impl ParserPool {
             })?,
         };
 
-        // Read file content with UTF-8 lossy fallback - M2 mitigation
-        let bytes = std::fs::read(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                TldrError::PathNotFound(path.to_path_buf())
-            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
-                TldrError::PermissionDenied(path.to_path_buf())
-            } else {
-                TldrError::IoError(e)
-            }
-        })?;
+        // M6: size-check BEFORE read. Otherwise a 1 GB minified JS file would
+        // be allocated into memory before being rejected.
+        let bytes = crate::fs::read_bounded(path, MAX_PARSE_SIZE as u64)?;
 
         // Convert to string with lossy UTF-8 handling
         let source = String::from_utf8_lossy(&bytes).to_string();
