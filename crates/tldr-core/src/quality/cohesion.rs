@@ -357,7 +357,11 @@ fn analyze_file_cohesion(
     file_path: &Path,
     options: &CohesionOptions,
 ) -> TldrResult<Vec<ClassCohesion>> {
-    let source = std::fs::read_to_string(file_path)?;
+    // M6: pre-read size guard so a huge generated file can't OOM the analyzer.
+    let source = crate::fs::read_to_string_bounded(
+        file_path,
+        *crate::fs::TLDR_MAX_FILE_SIZE_BYTES,
+    )?;
     let mut language = Language::from_path(file_path).ok_or_else(|| {
         TldrError::UnsupportedLanguage(
             file_path

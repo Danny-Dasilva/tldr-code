@@ -742,9 +742,16 @@ fn score_hotspots_v2(
     for hotspot in &mut hotspots {
         let full_path = path.join(&hotspot.file);
         let loc = if full_path.exists() {
-            std::fs::read_to_string(&full_path)
-                .map(|s| s.lines().count() as u32)
-                .unwrap_or(0)
+            // M6: pre-read size guard. LOC counting over a multi-GB artifact
+            // would either OOM or stall hotspot scoring for no useful signal;
+            // skip (loc=0) and move on, matching the existing Err-arm.
+            match crate::fs::read_to_string_bounded(
+                &full_path,
+                *crate::fs::TLDR_MAX_FILE_SIZE_BYTES,
+            ) {
+                Ok(s) => s.lines().count() as u32,
+                Err(_) => 0,
+            }
         } else {
             0
         };

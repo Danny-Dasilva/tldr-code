@@ -206,13 +206,18 @@ pub fn chunk_file<P: AsRef<Path>>(path: P, options: &ChunkOptions) -> TldrResult
         }
     }
 
-    // Read file content
-    let content = match std::fs::read_to_string(path) {
+    // Read file content with a pre-read size guard (M6): oversize files would
+    // otherwise OOM the process when slurped into a `String`.
+    let content = match crate::fs::read_to_string_bounded(path, *crate::fs::TLDR_MAX_FILE_SIZE_BYTES) {
         Ok(c) => c,
         Err(e) => {
             skipped.push(SkippedFile {
                 path: path.display().to_string(),
-                reason: format!("Read error: {}", e),
+                reason: if crate::fs::is_oversize(&e) {
+                    format!("Skipped (too large): {}", e)
+                } else {
+                    format!("Read error: {}", e)
+                },
             });
             return Ok(ChunkResult { chunks, skipped });
         }

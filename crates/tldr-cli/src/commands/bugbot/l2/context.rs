@@ -2,8 +2,8 @@
 //!
 //! Provides function-level change data (changed, inserted, deleted functions),
 //! file contents for both baseline and current revisions, and project-wide
-//! configuration. Includes DashMap-based caches for CFG, DFG, SSA, and
-//! contracts data, plus OnceLock-backed call graph and change impact fields.
+//! configuration. Includes bounded caches for CFG, DFG, SSA, and contracts
+//! data, plus OnceLock-backed call graph and change impact fields.
 //!
 //! # Daemon Integration (Phase 8.4)
 //!
@@ -11,10 +11,19 @@
 //! the daemon's QueryCache when available, falling back to on-the-fly
 //! construction when no daemon is running. The daemon field is populated via
 //! the `with_daemon` builder method.
+//!
+//! # Bounded Caches (Memory Port)
+//!
+//! The four per-function caches (CFG, DFG, SSA, contracts) are wrapped in
+//! [`BoundedCache`], which layers FIFO eviction on top of a `DashMap`. Each
+//! cache defaults to `5_000` entries and can be overridden via the
+//! `TLDR_L2_CACHE_MAX_ENTRIES` environment variable. The bound keeps peak
+//! resident set size predictable on large PRs (thousands of changed functions)
+//! while preserving hit rates on typical PRs (<500 functions).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use dashmap::DashMap;
 
@@ -25,6 +34,95 @@ use super::daemon_client::{DaemonClient, NoDaemon};
 use super::types::FunctionId;
 use crate::commands::contracts::types::ContractsReport;
 use crate::commands::remaining::types::ASTChange;
+
+/// Default per-cache entry cap when `TLDR_L2_CACHE_MAX_ENTRIES` is unset.
+const DEFAULT_L2_CACHE_MAX_ENTRIES: usize = 5_000;
+
+/// Resolve the per-cache max entry cap.
+///
+/// Reads `TLDR_L2_CACHE_MAX_ENTRIES` on each call; invalid or zero values
+/// fall back to [`DEFAULT_L2_CACHE_MAX_ENTRIES`]. Called once per cache at
+/// construction time, so the env-var cost is trivial.
+fn resolve_cache_cap() -> usize {
+    std::env::var("TLDR_L2_CACHE_MAX_ENTRIES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_L2_CACHE_MAX_ENTRIES)
+}
+
+/// Bounded, concurrent insert-only cache with FIFO eviction.
+///
+/// Wraps a `DashMap` with an auxiliary `Mutex<VecDeque<K>>` that tracks
+/// insertion order. Once `len() > cap`, the oldest key is evicted on the
+/// next `insert`. This gives bounded memory on pathological inputs (PRs
+/// touching thousands of functions) while matching `DashMap`'s `get`
+/// concurrency for the hot path.
+///
+/// The API intentionally mirrors the subset of `DashMap` used by
+/// [`L2Context`]: `get`, `insert`, and (in tests) `len`. `get` returns a
+/// `dashmap::mapref::one::Ref` to preserve the existing public signatures
+/// of `cfg_for` / `dfg_for` / `ssa_for` / `contracts_for`.
+pub(crate) struct BoundedCache<K, V>
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    inner: DashMap<K, V>,
+    order: Mutex<VecDeque<K>>,
+    cap: usize,
+}
+
+impl<K, V> BoundedCache<K, V>
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    /// Construct a cache with the provided capacity.
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            inner: DashMap::new(),
+            order: Mutex::new(VecDeque::new()),
+            cap: cap.max(1),
+        }
+    }
+
+    /// Get a reference to the cached value, if present.
+    pub(crate) fn get(&self, key: &K) -> Option<dashmap::mapref::one::Ref<'_, K, V>> {
+        self.inner.get(key)
+    }
+
+    /// Insert a value, evicting the oldest entry if the cache is over capacity.
+    ///
+    /// If `key` is already present the value is replaced and insertion order
+    /// is preserved (the key is not re-queued).
+    pub(crate) fn insert(&self, key: K, value: V) {
+        let was_present = self.inner.insert(key.clone(), value).is_some();
+        if was_present {
+            return;
+        }
+
+        // Lock is held only for pointer-sized pushes/pops; never across DashMap reads.
+        let mut order = match self.order.lock() {
+            Ok(g) => g,
+            // Poisoned lock: fall back to the inner data without touching ordering.
+            // Losing FIFO metadata is preferable to panicking mid-analysis.
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        order.push_back(key);
+        while order.len() > self.cap {
+            if let Some(evict_key) = order.pop_front() {
+                self.inner.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Number of cached entries.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
 
 /// A function that changed between baseline and current revisions.
 #[derive(Debug, Clone)]
@@ -114,14 +212,14 @@ pub struct L2Context {
     /// Delete). Used by DeltaEngine for finding extractors that need node-level
     /// diff data (e.g., `param-renamed`, `signature-regression`).
     pub ast_changes: HashMap<PathBuf, Vec<ASTChange>>,
-    /// Per-function CFG cache (Sync-safe via DashMap).
-    cfg_cache: DashMap<FunctionId, CfgInfo>,
-    /// Per-function DFG cache (Sync-safe via DashMap).
-    dfg_cache: DashMap<FunctionId, DfgInfo>,
-    /// Per-function SSA cache.
-    ssa_cache: DashMap<FunctionId, SsaFunction>,
-    /// Per-function contracts cache keyed by (FunctionId, version).
-    contracts_cache: DashMap<(FunctionId, ContractVersion), ContractsReport>,
+    /// Per-function CFG cache (bounded, Sync-safe).
+    cfg_cache: BoundedCache<FunctionId, CfgInfo>,
+    /// Per-function DFG cache (bounded, Sync-safe).
+    dfg_cache: BoundedCache<FunctionId, DfgInfo>,
+    /// Per-function SSA cache (bounded).
+    ssa_cache: BoundedCache<FunctionId, SsaFunction>,
+    /// Per-function contracts cache keyed by (FunctionId, version) (bounded).
+    contracts_cache: BoundedCache<(FunctionId, ContractVersion), ContractsReport>,
     /// Project-level call graph (computed once, shared).
     call_graph: OnceLock<ProjectCallGraph>,
     /// Change impact report (computed once, shared).
@@ -164,10 +262,10 @@ impl L2Context {
             baseline_contents,
             current_contents,
             ast_changes,
-            cfg_cache: DashMap::new(),
-            dfg_cache: DashMap::new(),
-            ssa_cache: DashMap::new(),
-            contracts_cache: DashMap::new(),
+            cfg_cache: BoundedCache::with_capacity(resolve_cache_cap()),
+            dfg_cache: BoundedCache::with_capacity(resolve_cache_cap()),
+            ssa_cache: BoundedCache::with_capacity(resolve_cache_cap()),
+            contracts_cache: BoundedCache::with_capacity(resolve_cache_cap()),
             call_graph: OnceLock::new(),
             change_impact: OnceLock::new(),
             is_first_run: false,

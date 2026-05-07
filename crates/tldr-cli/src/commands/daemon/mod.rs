@@ -54,6 +54,7 @@ pub mod daemon_impl;
 pub mod error;
 pub mod ipc;
 pub mod list;
+pub mod memory;
 pub mod notify;
 pub mod pid;
 pub mod query;
@@ -76,6 +77,10 @@ pub use ipc::{
 pub use pid::{
     check_stale_pid, cleanup_stale_pid, compute_hash, compute_pid_path, compute_socket_path,
     is_process_running, try_acquire_lock, PidGuard,
+};
+pub use memory::{
+    apply_address_space_limit, current_rss_bytes, evaluate_pressure, log_startup_banner,
+    register_cleanup_callback, CleanupCallback, MemorySettings, PressureAction,
 };
 pub use salsa::{hash_args, hash_path, CacheEntry, QueryCache, QueryKey, DEFAULT_MAX_ENTRIES};
 pub use types::{

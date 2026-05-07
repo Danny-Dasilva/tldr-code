@@ -28,11 +28,42 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::LazyLock;
 
 use clap::Args;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tldr_core::walker::walk_project;
+
+// Regex patterns for call-edge extraction. Compiled once per process instead
+// of once per file inside the walk loop — the per-file recompile was showing
+// up as a hotspot on large trees.
+static CALL_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\w+)\s*\(").expect("valid call regex"));
+
+static FUNC_PATTERN_PY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*def\s+(\w+)\s*\(").expect("valid py fn regex"));
+static FUNC_PATTERN_TS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:function\s+(\w+)|(\w+)\s*(?::\s*\w+)?\s*=\s*(?:async\s+)?(?:function|\([^)]*\)\s*=>))",
+    )
+    .expect("valid ts fn regex")
+});
+static FUNC_PATTERN_RS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)").expect("valid rs fn regex"));
+static FUNC_PATTERN_GO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*func\s+(?:\([^)]+\)\s+)?(\w+)\s*\(").expect("valid go fn regex")
+});
+static FUNC_PATTERN_JAVA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:public|private|protected)?\s*(?:static)?\s*\w+\s+(\w+)\s*\(")
+        .expect("valid java fn regex")
+});
+static FUNC_PATTERN_RB: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*def\s+(\w+)").expect("valid rb fn regex"));
+
+/// Per-file cap for call-edge extraction in `warm`. Large generated/minified
+/// files bring no useful call-graph signal and can OOM the walker.
+const WARM_MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 
 use crate::output::OutputFormat;
 
@@ -312,9 +343,14 @@ const SKIP_DIRS: &[&str] = &[
 /// Load ignore patterns from `.tldrignore` file in the project root.
 /// Returns directory stems to skip (e.g., "corpus" from "corpus/").
 fn load_tldrignore(project: &Path) -> HashSet<String> {
+    // `.tldrignore` should be tiny. Cap at 1 MiB so a stray huge file with
+    // that name can't OOM the warmer. Fall back to an empty set on any error.
+    const TLDRIGNORE_MAX_BYTES: u64 = 1024 * 1024;
     let mut patterns = HashSet::new();
     let ignore_path = project.join(".tldrignore");
-    if let Ok(content) = fs::read_to_string(&ignore_path) {
+    if let Ok(content) =
+        tldr_core::fs::read_to_string_bounded(&ignore_path, TLDRIGNORE_MAX_BYTES)
+    {
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -456,10 +492,21 @@ fn build_call_graph(
                 if extensions.contains(ext_str.as_str()) {
                     file_count += 1;
 
-                    // Extract call edges from this file
-                    if let Ok(content) = fs::read_to_string(path) {
-                        let file_edges = extract_call_edges(path, &content, &ext_str);
-                        edges.extend(file_edges);
+                    // Extract call edges from this file.
+                    // Size-gate before read so a stray multi-GB artifact
+                    // (build output, minified bundle) can't OOM the warmer.
+                    match tldr_core::fs::read_to_string_bounded(
+                        path,
+                        WARM_MAX_FILE_SIZE_BYTES,
+                    ) {
+                        Ok(content) => {
+                            let file_edges = extract_call_edges(path, &content, &ext_str);
+                            edges.extend(file_edges);
+                        }
+                        Err(_) => {
+                            // Skip silently — matches prior `if let Ok(_)` behaviour
+                            // for unreadable files, and avoids noise on oversize.
+                        }
                     }
                 }
             }
@@ -473,29 +520,33 @@ fn build_call_graph(
 ///
 /// This is a simplified regex-based implementation.
 /// Production code would use tree-sitter for accurate parsing.
+///
+/// # Performance
+///
+/// The regex patterns are compiled **once per process** (see the
+/// `FUNC_PATTERN_*` / `CALL_PATTERN` `LazyLock`s above) rather than once per
+/// file — the per-file recompile used to dominate warm-time on large trees.
 fn extract_call_edges(file_path: &std::path::Path, content: &str, lang: &str) -> Vec<CallEdge> {
     let mut edges = Vec::new();
     let mut current_func: Option<String> = None;
 
-    // Simple function/method detection patterns
-    let func_pattern = match lang {
-        "py" => Regex::new(r"^\s*def\s+(\w+)\s*\(").ok(),
-        "ts" | "tsx" | "js" | "jsx" => {
-            Regex::new(r"(?:function\s+(\w+)|(\w+)\s*(?::\s*\w+)?\s*=\s*(?:async\s+)?(?:function|\([^)]*\)\s*=>))").ok()
-        }
-        "rs" => Regex::new(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)").ok(),
-        "go" => Regex::new(r"^\s*func\s+(?:\([^)]+\)\s+)?(\w+)\s*\(").ok(),
-        "java" => Regex::new(r"^\s*(?:public|private|protected)?\s*(?:static)?\s*\w+\s+(\w+)\s*\(").ok(),
-        "rb" => Regex::new(r"^\s*def\s+(\w+)").ok(),
+    // Simple function/method detection patterns — cached statically.
+    let func_pattern: Option<&Regex> = match lang {
+        "py" => Some(&FUNC_PATTERN_PY),
+        "ts" | "tsx" | "js" | "jsx" => Some(&FUNC_PATTERN_TS),
+        "rs" => Some(&FUNC_PATTERN_RS),
+        "go" => Some(&FUNC_PATTERN_GO),
+        "java" => Some(&FUNC_PATTERN_JAVA),
+        "rb" => Some(&FUNC_PATTERN_RB),
         _ => None,
     };
 
-    // Simple call detection pattern (function calls)
-    let call_pattern = Regex::new(r"\b(\w+)\s*\(").ok();
+    // Simple call detection pattern (function calls) — shared across languages.
+    let call_pattern: &Regex = &CALL_PATTERN;
 
     for line in content.lines() {
         // Check for function definition
-        if let Some(ref pattern) = func_pattern {
+        if let Some(pattern) = func_pattern {
             if let Some(caps) = pattern.captures(line) {
                 // Get the first non-None capture group
                 current_func = caps
@@ -508,8 +559,8 @@ fn extract_call_edges(file_path: &std::path::Path, content: &str, lang: &str) ->
         }
 
         // Check for function calls within current function
-        if let (Some(ref current), Some(ref pattern)) = (&current_func, &call_pattern) {
-            for caps in pattern.captures_iter(line) {
+        if let Some(ref current) = current_func {
+            for caps in call_pattern.captures_iter(line) {
                 if let Some(call) = caps.get(1) {
                     let call_name = call.as_str();
                     // Skip common keywords and builtins

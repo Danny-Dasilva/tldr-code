@@ -72,8 +72,12 @@ fn find_import_in_file(
 
     for import in &imports {
         if module_matches(&import.module, target_module, language) {
-            // Read file to get the import statement text
-            let content = std::fs::read_to_string(file_path)?;
+            // Read file to get the import statement text.
+            // M6: pre-read size guard so a giant generated source can't OOM.
+            let content = crate::fs::read_to_string_bounded(
+                file_path,
+                *crate::fs::TLDR_MAX_FILE_SIZE_BYTES,
+            )?;
             let lines: Vec<&str> = content.lines().collect();
 
             // Find the line containing this import
@@ -91,7 +95,11 @@ fn find_import_in_file(
         if import.is_from {
             // from X import target_module
             if import.names.iter().any(|n| n == target_module) {
-                let content = std::fs::read_to_string(file_path)?;
+                // M6: pre-read size guard so a giant generated source can't OOM.
+                let content = crate::fs::read_to_string_bounded(
+                    file_path,
+                    *crate::fs::TLDR_MAX_FILE_SIZE_BYTES,
+                )?;
                 let lines: Vec<&str> = content.lines().collect();
                 let (line_number, import_statement) =
                     find_import_line(&lines, &import.module, true, language);
